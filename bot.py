@@ -1,9 +1,9 @@
 """
-Virtual Manager - LXC VPS deployer for Discord.
+Virtual Manager - LXC VPS deployer for Discord (prefix commands).
 
 Roles: owner > admin > user. Anyone without a role is denied.
-All commands are slash commands. Embeds have no colour stripe and no emoji
-except the optional custom brand emoji set with /vm-brand.
+Every VPS gets a name and a 6-character ID. Nodes are LXD hosts (local or remote).
+Custom emoji come from the emojis/ folder via .emoji-sync.
 """
 
 import os
@@ -15,34 +15,50 @@ import asyncio
 from datetime import datetime, timezone
 
 import discord
-from discord import app_commands
+from discord.ext import commands
 from dotenv import load_dotenv
 
 load_dotenv()
 
 TOKEN = os.environ["DISCORD_TOKEN"]
 OWNER_ID = int(os.environ["OWNER_ID"])
-GUILD_ID = int(os.environ["GUILD_ID"]) if os.getenv("GUILD_ID") else None
+PREFIX = os.getenv("PREFIX", ".")
 DB_PATH = os.getenv("DB_PATH", "vm_data.json")
+EMOJI_DIR = os.getenv("EMOJI_DIR", "emojis")
 DEFAULT_IMAGE = os.getenv("DEFAULT_IMAGE", "ubuntu:24.04")
 
-BRAND_NAME = "virtualmanager"
+ID_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 LEVELS = {"user": 1, "admin": 2, "owner": 3}
-NAME_RE = re.compile(r"^[a-z][a-z0-9-]{2,29}$")
+NAME_RE = re.compile(r"^[a-z][a-z0-9-]{2,23}$")
 SNAP_RE = re.compile(r"^[a-z0-9-]{1,30}$")
 SSHX_RE = re.compile(r"https://sshx\.io/s/[^\s\x1b]+")
+PLANS = {
+    "starter": {"cpu": 1, "ram": 1, "disk": 10},
+    "pro": {"cpu": 2, "ram": 4, "disk": 40},
+    "max": {"cpu": 4, "ram": 8, "disk": 80},
+}
 IMAGES = ["ubuntu:24.04", "ubuntu:22.04", "debian:12", "alpine/3.20", "archlinux"]
+PAST = {"start": "started", "stop": "stopped", "restart": "restarted"}
+HEALTH_CMD = "uptime; echo; free -m 2>/dev/null | head -2; echo; df -h / | tail -1"
+DDOS_CMD = (
+    "echo SYN_RECV=$(ss -tn state syn-recv 2>/dev/null | tail -n +2 | wc -l); "
+    "echo ESTAB=$(ss -tn state established 2>/dev/null | tail -n +2 | wc -l); "
+    "ss -tn state established 2>/dev/null | tail -n +2 | awk '{print $5}' "
+    "| sed 's/:[0-9]*$//' | sort | uniq -c | sort -rn | head -5; "
+    "uptime"
+)
 
 
-# ---------------------------------------------------------------- storage
+# ================================================================ storage
 
 class Store:
     def __init__(self, path):
         self.path = path
-        self.data = {"roles": {}, "vps": {}, "brand_emoji": None}
+        self.data = {"roles": {}, "vps": {}, "nodes": {}, "emojis": {}}
         if os.path.exists(path):
             with open(path) as f:
                 self.data.update(json.load(f))
+        self.data["nodes"].setdefault("local", {"address": None})
 
     def save(self):
         with open(self.path, "w") as f:
@@ -52,7 +68,7 @@ class Store:
 store = Store(DB_PATH)
 
 
-# ---------------------------------------------------------------- shell / lxc
+# ================================================================ shell / lxc
 
 async def sh(*args, timeout=120):
     try:
@@ -73,19 +89,37 @@ def lxc(*args, timeout=120):
     return sh("lxc", *args, timeout=timeout)
 
 
-async def instance(name):
-    rc, out, _ = await lxc("list", name, "--format", "json")
-    if rc or not out:
-        return None
-    for item in json.loads(out):
-        if item["name"] == name:
+async def fetch_instances(node):
+    args = ["list"]
+    if node != "local":
+        args.append(f"{node}:")
+    rc, out, _ = await lxc(*args, "--format", "json")
+    if rc != 0:
+        return None  # node unreachable
+    return json.loads(out) if out else []
+
+
+async def live_map():
+    result = {}
+    for node in store.data["nodes"]:
+        items = await fetch_instances(node)
+        for item in items or []:
+            result[(node, item["name"])] = item
+    return result
+
+
+def lxc_ref(vid):
+    meta = store.data["vps"][vid]
+    return meta["lxc"] if meta["node"] == "local" else f"{meta['node']}:{meta['lxc']}"
+
+
+async def vps_item(vid):
+    meta = store.data["vps"][vid]
+    items = await fetch_instances(meta["node"])
+    for item in items or []:
+        if item["name"] == meta["lxc"]:
             return item
     return None
-
-
-async def instances():
-    rc, out, _ = await lxc("list", "--format", "json")
-    return json.loads(out) if rc == 0 and out else []
 
 
 def ipv4(item):
@@ -102,55 +136,227 @@ def ipv4(item):
 
 
 def status_of(item):
-    return item["status"] if item else "missing"
+    return item["status"] if item else "unknown"
 
 
-async def start_sshx(name):
-    await lxc("exec", name, "--", "sh", "-c",
-              "command -v sshx >/dev/null 2>&1 || curl -sSf https://sshx.io/get | sh",
-              timeout=300)
-    await lxc("exec", name, "--", "sh", "-c",
-              "pkill -x sshx; rm -f /tmp/sshx.log; nohup sshx > /tmp/sshx.log 2>&1 &",
-              timeout=30)
-    for _ in range(30):
-        _, out, _ = await lxc("exec", name, "--", "sh", "-c", "cat /tmp/sshx.log 2>/dev/null", timeout=20)
-        match = SSHX_RE.search(out)
+def usage_text(item):
+    state = (item or {}).get("state") or {}
+    cpu_s = (state.get("cpu") or {}).get("usage", 0) / 1e9
+    mem = (state.get("memory") or {}).get("usage", 0) / 1024 / 1024
+    disk = ((state.get("disk") or {}).get("root") or {}).get("usage", 0) / 1024 / 1024 / 1024
+    return cpu_s, mem, disk
+
+
+async def start_sshx(ref):
+    script = (
+        "command -v curl >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq curl) "
+        "|| apk add -q curl || true; "
+        "command -v sshx >/dev/null 2>&1 || curl -sSf https://sshx.io/get | sh; "
+        "pkill -x sshx 2>/dev/null || true; rm -f /tmp/sshx.log; "
+        "setsid sh -c 'exec sshx' </dev/null >/tmp/sshx.log 2>&1 &"
+    )
+    await lxc("exec", ref, "--", "sh", "-c", script, timeout=600)
+    log = ""
+    for _ in range(40):
+        _, log, _ = await lxc("exec", ref, "--", "sh", "-c", "cat /tmp/sshx.log 2>/dev/null", timeout=20)
+        match = SSHX_RE.search(log)
         if match:
-            return match.group(0)
-        await asyncio.sleep(1)
-    return None
+            return match.group(0), ""
+        await asyncio.sleep(1.5)
+    return None, log
 
 
-# ---------------------------------------------------------------- embeds / replies
+def remote_url(addr):
+    if not addr.startswith("https://"):
+        addr = "https://" + addr
+    if not re.search(r":\d+$", addr.replace("https://", "")):
+        addr += ":8443"
+    return addr
 
-def brand():
-    eid = store.data.get("brand_emoji")
-    return f"<:{BRAND_NAME}:{eid}> " if eid else ""
+
+# ================================================================ emoji / embeds
+
+def E(name):
+    eid = store.data["emojis"].get(name)
+    return f"<:{name}:{eid}>" if eid else ""
 
 
-def embed(title, desc="", fields=()):
+def PE(name):
+    eid = store.data["emojis"].get(name)
+    return discord.PartialEmoji(name=name, id=int(eid)) if eid else None
+
+
+def embed(title, desc="", fields=(), icon=None):
+    head = f"{E(icon)} " if icon and E(icon) else ""
     e = discord.Embed(
-        title=f"{brand()}{title}",
-        description=desc or None,
-        color=discord.Color.default(),  # default colour = no stripe
+        title=(head + title)[:256],
+        description=(desc or None),
+        color=discord.Color.default(),  # default colour: no stripe
     )
     for name, value, inline in fields:
-        e.add_field(name=name, value=str(value)[:1024] or "none", inline=inline)
+        e.add_field(name=str(name)[:256], value=str(value)[:1024] or "none", inline=inline)
     e.set_footer(text="Virtual Manager")
     e.timestamp = datetime.now(timezone.utc)
     return e
 
 
-async def send(interaction, e, ephemeral=True, view=None, file=None):
-    kw = {"embed": e, "ephemeral": ephemeral}
-    if view is not None:
-        kw["view"] = view
-    if file is not None:
-        kw["file"] = file
-    if interaction.response.is_done():
-        return await interaction.followup.send(**kw)
-    return await interaction.response.send_message(**kw)
+async def reply_err(ctx, title, desc):
+    return await ctx.reply(embed=embed(title, desc, icon="err"), mention_author=False)
 
+
+async def dm(ctx, e):
+    try:
+        await ctx.author.send(embed=e)
+        await ctx.reply(embed=embed("Sent", "Check your DMs."), mention_author=False)
+    except discord.Forbidden:
+        await reply_err(ctx, "DMs closed", "Enable direct messages from server members to receive this.")
+
+
+# ================================================================ permissions
+
+def role_of(uid):
+    if uid == OWNER_ID:
+        return "owner"
+    return store.data["roles"].get(str(uid))
+
+
+def has_level(uid, need):
+    role = role_of(uid)
+    return role is not None and LEVELS[role] >= LEVELS[need]
+
+
+def can_manage(uid, vid):
+    if has_level(uid, "admin"):
+        return True
+    return store.data["vps"].get(vid, {}).get("owner") == str(uid)
+
+
+def requires(level):
+    async def predicate(ctx):
+        if has_level(ctx.author.id, level):
+            return True
+        raise commands.CheckFailure(level)
+    return commands.check(predicate)
+
+
+def find_vps(ref):
+    ref = ref.strip()
+    for vid, meta in store.data["vps"].items():
+        if vid == ref.upper() or meta["name"].lower() == ref.lower():
+            return vid
+    return None
+
+
+def new_id():
+    while True:
+        vid = "".join(secrets.choice(ID_ALPHABET) for _ in range(6))
+        if vid not in store.data["vps"]:
+            return vid
+
+
+# ================================================================ actions
+
+async def perform(vid, action):
+    if vid not in store.data["vps"]:
+        return embed("Not found", "That VPS no longer exists.", icon="err")
+    meta = store.data["vps"][vid]
+    ref = lxc_ref(vid)
+
+    if action in PAST:
+        rc, _, e = await lxc(action, ref, timeout=300)
+        if rc:
+            return embed("Failed", e or "unknown error", icon="err")
+        item = await vps_item(vid)
+        return embed(f"{meta['name']} {PAST[action]}", f"Status: {status_of(item)}", icon=action)
+
+    if action == "sshx":
+        link, log = await start_sshx(ref)
+        if not link:
+            return embed("SSHX failed", f"No link was produced. Last log lines:\n```\n{log[-1200:] or 'no output'}\n```", icon="err")
+        return embed("SSHX live", f"{link}\n\nAnyone with this link has root access. Stop it when finished.", icon="sshx")
+
+    if action == "sshx_stop":
+        await lxc("exec", ref, "--", "sh", "-c", "pkill -x sshx || true")
+        return embed("SSHX stopped", f"The shared terminal on `{meta['name']}` was closed.", icon="sshx_stop")
+
+    if action == "health":
+        rc, out, err = await lxc("exec", ref, "--", "sh", "-c", HEALTH_CMD, timeout=60)
+        return embed(f"Health: {meta['name']}", f"```\n{(out or err)[-3000:] or 'no output'}\n```", icon="health")
+
+    if action == "usage":
+        item = await vps_item(vid)
+        if not item:
+            return embed("Offline", f"`{meta['name']}` could not be read from its node.", icon="err")
+        cpu_s, mem, disk = usage_text(item)
+        return embed(f"Usage: {meta['name']}", "", [
+            ("Status", status_of(item), True),
+            ("CPU time", f"{cpu_s:.1f} s", True),
+            ("Memory", f"{mem:.0f} MB", True),
+            ("Disk", f"{disk:.2f} GB", True),
+        ], icon="usage")
+
+    if action == "password":
+        pw = secrets.token_urlsafe(16)
+        rc, _, e = await lxc("exec", ref, "--", "sh", "-c", f"echo 'root:{pw}' | chpasswd")
+        if rc:
+            return embed("Failed", e or "unknown error", icon="err")
+        return embed("Root password reset", f"||{pw}||", icon="password")
+
+    if action == "snapshot":
+        snap = f"snap-{datetime.now(timezone.utc):%Y%m%d%H%M}"
+        rc, _, e = await lxc("snapshot", ref, snap, timeout=600)
+        if rc:
+            return embed("Failed", e or "unknown error", icon="err")
+        return embed("Snapshot created", f"`{meta['name']}` saved as `{snap}`.", icon="snap")
+
+    if action == "delete":
+        rc, _, e = await lxc("delete", ref, "--force", timeout=300)
+        if rc and "not found" not in e.lower():
+            return embed("Failed", e or "unknown error", icon="err")
+        store.data["vps"].pop(vid, None)
+        store.save()
+        return embed("VPS deleted", f"`{meta['name']}` ({vid}) was removed.", icon="delete")
+
+    return embed("Unknown action", action, icon="err")
+
+
+async def manage_embed(vid):
+    meta = store.data["vps"][vid]
+    item = await vps_item(vid)
+    return embed(f"{meta['name']}", "", [
+        ("ID", vid, True),
+        ("Status", status_of(item), True),
+        ("IPv4", ipv4(item), True),
+        ("Owner", f"<@{meta['owner']}>", True),
+        ("Node", meta["node"], True),
+        ("Image", meta["image"], True),
+        ("Plan", f"{meta.get('plan', 'custom')}: {meta['cpu']} vCPU / {meta['ram']} GB RAM / {meta['disk']} GB disk", False),
+    ], icon="vps")
+
+
+async def deploy(node, plan, image, name, owner_id):
+    if any(m["name"].lower() == name.lower() for m in store.data["vps"].values()):
+        return None, f"A VPS named `{name}` already exists."
+    vid = new_id()
+    lxc_name = f"vm-{vid.lower()}"
+    p = PLANS[plan]
+    prefix = "" if node == "local" else f"{node}:"
+    rc, _, e = await lxc("launch", image, prefix + lxc_name,
+                         "-c", f"limits.cpu={p['cpu']}",
+                         "-c", f"limits.memory={p['ram']}GiB",
+                         "-d", f"root,size={p['disk']}GiB", timeout=900)
+    if rc:
+        return None, e or "launch failed"
+    store.data["vps"][vid] = {
+        "name": name, "owner": str(owner_id), "node": node, "lxc": lxc_name,
+        "image": image, "plan": plan, "cpu": p["cpu"], "ram": p["ram"], "disk": p["disk"],
+        "created": datetime.now(timezone.utc).isoformat(),
+    }
+    store.save()
+    return vid, None
+
+
+# ================================================================ UI components
 
 class Confirm(discord.ui.View):
     def __init__(self, user_id):
@@ -174,310 +380,238 @@ class Confirm(discord.ui.View):
         await interaction.response.defer()
 
 
-async def confirmed(interaction, title, desc):
-    view = Confirm(interaction.user.id)
-    await send(interaction, embed(title, desc), view=view)
+async def ask_confirm(ctx, title, desc):
+    view = Confirm(ctx.author.id)
+    msg = await ctx.reply(embed=embed(title, desc, icon="warn"), view=view, mention_author=False)
     await view.wait()
-    return view.value is True
+    return view.value is True, msg
 
 
-# ---------------------------------------------------------------- permissions
-
-def role_of(uid):
-    if uid == OWNER_ID:
-        return "owner"
-    return store.data["roles"].get(str(uid))
-
-
-def has_level(uid, need):
-    role = role_of(uid)
-    return role is not None and LEVELS[role] >= LEVELS[need]
-
-
-def can_manage(uid, name):
-    if has_level(uid, "admin"):
-        return True
-    return store.data["vps"].get(name, {}).get("owner") == str(uid)
+ACTIONS = [
+    ("Start", "start", discord.ButtonStyle.success, 0),
+    ("Stop", "stop", discord.ButtonStyle.danger, 0),
+    ("Restart", "restart", discord.ButtonStyle.primary, 0),
+    ("SSHX", "sshx", discord.ButtonStyle.primary, 0),
+    ("Stop SSHX", "sshx_stop", discord.ButtonStyle.secondary, 0),
+    ("Health", "health", discord.ButtonStyle.primary, 1),
+    ("Usage", "usage", discord.ButtonStyle.secondary, 1),
+    ("Snapshot", "snapshot", discord.ButtonStyle.secondary, 1),
+    ("Password", "password", discord.ButtonStyle.secondary, 1),
+    ("Delete", "delete", discord.ButtonStyle.danger, 1),
+]
 
 
-def gate(level):
-    async def predicate(interaction: discord.Interaction):
-        if has_level(interaction.user.id, level):
+class ManageView(discord.ui.View):
+    def __init__(self, vid):
+        super().__init__(timeout=900)
+        self.vid = vid
+        for label, action, style, row in ACTIONS:
+            btn = discord.ui.Button(label=label, style=style, row=row, emoji=PE(action))
+            btn.callback = self.make_callback(action)
+            self.add_item(btn)
+
+    def make_callback(self, action):
+        async def callback(interaction):
+            await self.run(interaction, action)
+        return callback
+
+    async def interaction_check(self, interaction):
+        if can_manage(interaction.user.id, self.vid):
             return True
-        raise app_commands.CheckFailure(level)
-    return app_commands.check(predicate)
+        await interaction.response.send_message(
+            embed=embed("Access denied", "You can only manage VPS assigned to you.", icon="lock"), ephemeral=True)
+        return False
+
+    async def run(self, interaction, action):
+        if action == "delete":
+            if not has_level(interaction.user.id, "admin"):
+                return await interaction.response.send_message(
+                    embed=embed("Access denied", "Only admins can delete VPS.", icon="lock"), ephemeral=True)
+            view = Confirm(interaction.user.id)
+            await interaction.response.send_message(
+                embed=embed("Confirm delete", "This permanently deletes the VPS and its data.", icon="warn"),
+                view=view, ephemeral=True)
+            await view.wait()
+            if not view.value:
+                return await interaction.followup.send(embed=embed("Cancelled", "No changes were made."), ephemeral=True)
+            return await interaction.followup.send(embed=await perform(self.vid, "delete"), ephemeral=True)
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        await interaction.followup.send(embed=await perform(self.vid, action), ephemeral=True)
 
 
-def guard(interaction, name):
-    if name not in store.data["vps"]:
-        return embed("Not found", f"`{name}` is not a Virtual Manager VPS.")
-    if not can_manage(interaction.user.id, name):
-        return embed("Access denied", "You can only manage VPS assigned to you.")
-    return None
+class PickView(discord.ui.View):
+    def __init__(self, vids):
+        super().__init__(timeout=120)
+        select = discord.ui.Select(
+            placeholder="Choose a VPS",
+            options=[discord.SelectOption(label=f"{store.data['vps'][v]['name']} ({v})", value=v) for v in vids[:25]],
+        )
+        select.callback = self.picked
+        self.add_item(select)
+
+    async def picked(self, interaction):
+        vid = interaction.data["values"][0]
+        if not can_manage(interaction.user.id, vid):
+            return await interaction.response.send_message(
+                embed=embed("Access denied", "That VPS is not assigned to you.", icon="lock"), ephemeral=True)
+        await interaction.response.send_message(embed=await manage_embed(vid), view=ManageView(vid), ephemeral=True)
 
 
-# ---------------------------------------------------------------- client
+class DeployModal(discord.ui.Modal, title="Deploy VPS"):
+    vps_name = discord.ui.TextInput(label="VPS name", placeholder="my-server", min_length=3, max_length=24)
+    owner_id = discord.ui.TextInput(label="Owner Discord ID (blank = you)", required=False, max_length=20)
+
+    def __init__(self, parent):
+        super().__init__()
+        self.parent = parent
+
+    async def on_submit(self, interaction):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        if not has_level(interaction.user.id, "admin"):
+            return await interaction.followup.send(embed=embed("Access denied", "Admins only.", icon="lock"), ephemeral=True)
+        name = self.vps_name.value.strip().lower()
+        if not NAME_RE.match(name):
+            return await interaction.followup.send(
+                embed=embed("Invalid name", "Use 3-24 lowercase letters, digits or dashes, starting with a letter.", icon="err"),
+                ephemeral=True)
+        raw = self.owner_id.value.strip()
+        if raw and not raw.isdigit():
+            return await interaction.followup.send(embed=embed("Invalid owner", "Owner must be a Discord user ID.", icon="err"), ephemeral=True)
+        owner = int(raw) if raw else interaction.user.id
+        v = self.parent
+        vid, err = await deploy(v.node, v.plan, v.image, name, owner)
+        if err:
+            return await interaction.followup.send(embed=embed("Deploy failed", err, icon="err"), ephemeral=True)
+        item = await vps_item(vid)
+        p = PLANS[v.plan]
+        await interaction.followup.send(embed=embed("VPS deployed", f"`{name}` is ready.", [
+            ("ID", vid, True), ("Owner", f"<@{owner}>", True), ("Node", v.node, True),
+            ("Image", v.image, True), ("Resources", f"{p['cpu']} vCPU / {p['ram']} GB / {p['disk']} GB", False),
+            ("IPv4", ipv4(item), True), ("Status", status_of(item), True),
+        ], icon="vps"), ephemeral=True)
+
+
+class DeployView(discord.ui.View):
+    def __init__(self, author_id):
+        super().__init__(timeout=300)
+        self.author_id = author_id
+        self.plan = "pro"
+        self.image = DEFAULT_IMAGE
+        self.node = "local"
+
+        plan_sel = discord.ui.Select(placeholder="Plan", row=0, options=[
+            discord.SelectOption(label=k.title(), value=k, default=(k == self.plan),
+                                 description=f"{v['cpu']} vCPU / {v['ram']} GB RAM / {v['disk']} GB disk")
+            for k, v in PLANS.items()])
+        plan_sel.callback = self.on_plan
+
+        image_sel = discord.ui.Select(placeholder="Image", row=1, options=[
+            discord.SelectOption(label=i, value=i, default=(i == self.image)) for i in IMAGES])
+        image_sel.callback = self.on_image
+
+        node_sel = discord.ui.Select(placeholder="Node", row=2, options=[
+            discord.SelectOption(label=n, value=n, default=(n == self.node),
+                                 description=(meta.get("address") or "this host"))
+            for n, meta in list(store.data["nodes"].items())[:25]])
+        node_sel.callback = self.on_node
+
+        cont = discord.ui.Button(label="Continue", style=discord.ButtonStyle.success, row=3, emoji=PE("vps"))
+        cont.callback = self.on_continue
+
+        for item in (plan_sel, image_sel, node_sel, cont):
+            self.add_item(item)
+
+    def preview(self):
+        p = PLANS[self.plan]
+        return embed("Deploy a VPS", "Pick the options below, then press Continue to name it.", [
+            ("Plan", f"{self.plan.title()}: {p['cpu']} vCPU / {p['ram']} GB / {p['disk']} GB", False),
+            ("Image", self.image, True),
+            ("Node", self.node, True),
+        ], icon="vps")
+
+    async def interaction_check(self, interaction):
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message(embed=embed("Not yours", "Only the person who opened this can use it.", icon="lock"), ephemeral=True)
+            return False
+        if not has_level(interaction.user.id, "admin"):
+            await interaction.response.send_message(embed=embed("Access denied", "Admins only.", icon="lock"), ephemeral=True)
+            return False
+        return True
+
+    async def on_plan(self, interaction):
+        self.plan = interaction.data["values"][0]
+        await interaction.response.edit_message(embed=self.preview(), view=self)
+
+    async def on_image(self, interaction):
+        self.image = interaction.data["values"][0]
+        await interaction.response.edit_message(embed=self.preview(), view=self)
+
+    async def on_node(self, interaction):
+        self.node = interaction.data["values"][0]
+        await interaction.response.edit_message(embed=self.preview(), view=self)
+
+    async def on_continue(self, interaction):
+        await interaction.response.send_modal(DeployModal(self))
+
+
+# ================================================================ bot
 
 intents = discord.Intents.default()
+intents.message_content = True
+
+bot = commands.Bot(command_prefix=PREFIX, intents=intents, help_command=None, case_insensitive=True)
 
 
-class VirtualManager(discord.Client):
-    def __init__(self):
-        super().__init__(intents=intents)
-        self.tree = app_commands.CommandTree(self)
-
-    async def setup_hook(self):
-        if GUILD_ID:
-            guild = discord.Object(id=GUILD_ID)
-            self.tree.copy_global_to(guild=guild)
-            await self.tree.sync(guild=guild)
-        else:
-            await self.tree.sync()
-
-
-client = VirtualManager()
-tree = client.tree
-
-
-@tree.error
-async def on_app_error(interaction, error):
-    if isinstance(error, app_commands.CheckFailure):
-        e = embed("Access denied", "You need a Virtual Manager role to use this. Ask an admin to add you.")
-    else:
-        e = embed("Error", str(error)[:1000])
-    try:
-        await send(interaction, e)
-    except discord.HTTPException:
-        pass
-
-
-@client.event
+@bot.event
 async def on_ready():
-    print(f"Virtual Manager online as {client.user} ({len(client.tree.get_commands())} commands)")
+    await bot.change_presence(activity=discord.Game(name=f"{PREFIX}help"))
+    print(f"Virtual Manager online as {bot.user} ({len(bot.commands)} commands)")
 
 
-# ================================================================ USER COMMANDS
-
-@tree.command(name="vm-help", description="Show every Virtual Manager command")
-@gate("user")
-async def vm_help(interaction: discord.Interaction):
-    await interaction.response.defer(ephemeral=True)
-    await send(interaction, embed(
-        "Command Index",
-        "Commands are grouped by the role needed to run them.",
-        [
-            ("User", "`vm-help` `vm-whoami` `vm-list` `vm-info` `vm-usage` `vm-ip` `vm-start` `vm-stop` `vm-restart` `vm-exec` `vm-sshx` `vm-sshx-stop` `vm-password` `vm-snapshot` `vm-snapshots` `vm-restore` `vm-host`", False),
-            ("Admin", "`vm-deploy` `vm-delete` `vm-limits` `vm-transfer` `vm-all` `vm-images` `vm-users` `vm-user-add` `vm-user-remove`", False),
-            ("Owner", "`vm-admin-add` `vm-admin-remove` `vm-brand` `vm-export`", False),
-        ],
-    ))
+@bot.event
+async def on_command_error(ctx, error):
+    if isinstance(error, commands.CommandNotFound):
+        return
+    if isinstance(error, commands.CheckFailure):
+        e = embed("Access denied", "You do not have permission for this command.", icon="lock")
+    elif isinstance(error, (commands.MissingRequiredArgument, commands.BadArgument)):
+        usage = f"`{PREFIX}{ctx.command.qualified_name} {ctx.command.signature}`" if ctx.command else "Check the usage."
+        e = embed("Usage", usage, icon="err")
+    else:
+        e = embed("Error", str(getattr(error, "original", error))[:1000], icon="err")
+    await ctx.reply(embed=e, mention_author=False)
 
 
-@tree.command(name="vm-whoami", description="Show your role and assigned VPS count")
-@gate("user")
-async def vm_whoami(interaction: discord.Interaction):
-    await interaction.response.defer(ephemeral=True)
-    uid = str(interaction.user.id)
-    mine = [n for n, v in store.data["vps"].items() if v["owner"] == uid]
-    await send(interaction, embed("Identity", "", [
-        ("Role", role_of(interaction.user.id).capitalize(), True),
+# ---------------------------------------------------------------- info
+
+@bot.command(name="help", help="Show all commands")
+async def cmd_help(ctx):
+    await ctx.reply(embed=embed("Command Index", f"Prefix: `{PREFIX}`", [
+        ("General", "`help` `ping` `whoami` `host` `plans` `images`", False),
+        ("VPS (user)", "`list` `info` `manage` `start` `stop` `restart` `health` `usage` `ip` `exec` `sshx` `sshx-stop` `password` `snapshot` `snapshots` `restore` `ddos`", False),
+        ("Admin", "`vps-deploy` `resize` `delete` `transfer` `all` `users` `user-add` `user-remove` `node` `nodecheck`", False),
+        ("Owner", "`admin-add` `admin-remove` `emoji-sync` `emoji-list` `export`", False),
+    ], icon="vps"), mention_author=False)
+
+
+@bot.command(name="ping", help="Check bot latency")
+async def cmd_ping(ctx):
+    await ctx.reply(embed=embed("Pong", f"Latency: {round(bot.latency * 1000)} ms", icon="ok"), mention_author=False)
+
+
+@bot.command(name="whoami", help="Show your role and assigned VPS")
+@requires("user")
+async def cmd_whoami(ctx):
+    mine = [v for v in store.data["vps"] if can_manage(ctx.author.id, v) and store.data["vps"][v]["owner"] == str(ctx.author.id)]
+    await ctx.reply(embed=embed("Identity", "", [
+        ("Role", role_of(ctx.author.id).title(), True),
         ("Assigned VPS", len(mine), True),
-    ]))
+    ], icon="ok"), mention_author=False)
 
 
-@tree.command(name="vm-list", description="List the VPS you can manage")
-@gate("user")
-async def vm_list(interaction: discord.Interaction):
-    await interaction.response.defer(ephemeral=True)
-    live = {i["name"]: i for i in await instances()}
-    rows = []
-    for name in store.data["vps"]:
-        if can_manage(interaction.user.id, name):
-            item = live.get(name)
-            rows.append(f"`{name}` - {status_of(item).lower()} - {ipv4(item)}")
-    await send(interaction, embed("VPS List", "\n".join(rows) or "No VPS assigned to you."))
-
-
-@tree.command(name="vm-info", description="Show details for a VPS")
-@app_commands.describe(vps="VPS name")
-@gate("user")
-async def vm_info(interaction: discord.Interaction, vps: str):
-    await interaction.response.defer(ephemeral=True)
-    if err := guard(interaction, vps):
-        return await send(interaction, err)
-    meta = store.data["vps"][vps]
-    item = await instance(vps)
-    await send(interaction, embed(f"VPS {vps}", "", [
-        ("Owner", f"<@{meta['owner']}>", True),
-        ("Status", status_of(item), True),
-        ("IPv4", ipv4(item), True),
-        ("Image", meta.get("image"), True),
-        ("vCPU", meta.get("cpu"), True),
-        ("RAM", f"{meta.get('ram_gb')} GB", True),
-        ("Disk", f"{meta.get('disk_gb')} GB", True),
-        ("Created", meta.get("created", "unknown")[:19].replace("T", " ") + " UTC", False),
-    ]))
-
-
-@tree.command(name="vm-usage", description="Show live CPU, memory and disk usage for a VPS")
-@app_commands.describe(vps="VPS name")
-@gate("user")
-async def vm_usage(interaction: discord.Interaction, vps: str):
-    await interaction.response.defer(ephemeral=True)
-    if err := guard(interaction, vps):
-        return await send(interaction, err)
-    item = await instance(vps)
-    if not item:
-        return await send(interaction, embed("Offline", f"`{vps}` could not be read from LXC."))
-    state = item.get("state") or {}
-    cpu_ns = (state.get("cpu") or {}).get("usage", 0)
-    mem = (state.get("memory") or {}).get("usage", 0) / 1024 / 1024
-    disk = ((state.get("disk") or {}).get("root") or {}).get("usage", 0) / 1024 / 1024 / 1024
-    await send(interaction, embed(f"Usage {vps}", "", [
-        ("Status", status_of(item), True),
-        ("CPU time", f"{cpu_ns / 1e9:.1f} s", True),
-        ("Memory", f"{mem:.0f} MB", True),
-        ("Disk", f"{disk:.2f} GB", True),
-    ]))
-
-
-@tree.command(name="vm-ip", description="Show the IPv4 address of a VPS")
-@app_commands.describe(vps="VPS name")
-@gate("user")
-async def vm_ip(interaction: discord.Interaction, vps: str):
-    await interaction.response.defer(ephemeral=True)
-    if err := guard(interaction, vps):
-        return await send(interaction, err)
-    await send(interaction, embed("IPv4", f"`{vps}` is at `{ipv4(await instance(vps))}`."))
-
-
-def lifecycle(cmd, verb, past):
-    @tree.command(name=f"vm-{cmd}", description=f"{verb.capitalize()} a VPS you manage")
-    @app_commands.describe(vps="VPS name")
-    @gate("user")
-    async def handler(interaction: discord.Interaction, vps: str):
-        await interaction.response.defer(ephemeral=True)
-        if err := guard(interaction, vps):
-            return await send(interaction, err)
-        rc, _, e = await lxc(verb, vps, timeout=300)
-        if rc:
-            return await send(interaction, embed("Failed", e or "unknown error"))
-        item = await instance(vps)
-        await send(interaction, embed(f"VPS {past}", f"`{vps}` is now {past}.",
-                                      [("Status", status_of(item), True)]))
-    return handler
-
-
-lifecycle("start", "start", "started")
-lifecycle("stop", "stop", "stopped")
-lifecycle("restart", "restart", "restarted")
-
-
-@tree.command(name="vm-exec", description="Run a shell command inside a VPS")
-@app_commands.describe(vps="VPS name", command="Shell command to run")
-@gate("user")
-async def vm_exec(interaction: discord.Interaction, vps: str, command: str):
-    await interaction.response.defer(ephemeral=True)
-    if err := guard(interaction, vps):
-        return await send(interaction, err)
-    rc, out, err = await lxc("exec", vps, "--", "sh", "-c", command, timeout=60)
-    output = "\n".join(part for part in (out, err) if part).strip() or "(no output)"
-    await send(interaction, embed(f"Exec {vps}", f"```\n{output[-3000:]}\n```", [("Exit code", rc, True)]))
-
-
-@tree.command(name="vm-sshx", description="Start a shared SSHX web terminal inside a VPS")
-@app_commands.describe(vps="VPS name")
-@gate("user")
-async def vm_sshx(interaction: discord.Interaction, vps: str):
-    await interaction.response.defer(ephemeral=True)
-    if err := guard(interaction, vps):
-        return await send(interaction, err)
-    link = await start_sshx(vps)
-    if not link:
-        return await send(interaction, embed("SSHX failed", "The session did not come online in time. Try again."))
-    await send(interaction, embed("SSHX session live", "", [
-        ("Link", link, False),
-        ("Warning", "Anyone with this link gets a root shell. Stop it with vm-sshx-stop when finished.", False),
-    ]))
-
-
-@tree.command(name="vm-sshx-stop", description="Stop the SSHX session inside a VPS")
-@app_commands.describe(vps="VPS name")
-@gate("user")
-async def vm_sshx_stop(interaction: discord.Interaction, vps: str):
-    await interaction.response.defer(ephemeral=True)
-    if err := guard(interaction, vps):
-        return await send(interaction, err)
-    await lxc("exec", vps, "--", "sh", "-c", "pkill -x sshx || true")
-    await send(interaction, embed("SSHX stopped", f"The shared terminal on `{vps}` was closed."))
-
-
-@tree.command(name="vm-password", description="Generate a new root password for a VPS")
-@app_commands.describe(vps="VPS name")
-@gate("user")
-async def vm_password(interaction: discord.Interaction, vps: str):
-    await interaction.response.defer(ephemeral=True)
-    if err := guard(interaction, vps):
-        return await send(interaction, err)
-    pw = secrets.token_urlsafe(16)
-    rc, _, e = await lxc("exec", vps, "--", "sh", "-c", f"echo 'root:{pw}' | chpasswd")
-    if rc:
-        return await send(interaction, embed("Failed", e or "unknown error"))
-    await send(interaction, embed("Root password reset", "", [
-        ("VPS", vps, True),
-        ("Password", f"||{pw}||", False),
-    ]))
-
-
-@tree.command(name="vm-snapshot", description="Create a snapshot of a VPS")
-@app_commands.describe(vps="VPS name", snapshot="Snapshot name (lowercase, digits, dashes)")
-@gate("user")
-async def vm_snapshot(interaction: discord.Interaction, vps: str, snapshot: str):
-    await interaction.response.defer(ephemeral=True)
-    if err := guard(interaction, vps):
-        return await send(interaction, err)
-    if not SNAP_RE.match(snapshot):
-        return await send(interaction, embed("Invalid name", "Use lowercase letters, digits and dashes."))
-    rc, _, e = await lxc("snapshot", vps, snapshot, timeout=600)
-    if rc:
-        return await send(interaction, embed("Failed", e or "unknown error"))
-    await send(interaction, embed("Snapshot created", f"`{vps}` saved as `{snapshot}`."))
-
-
-@tree.command(name="vm-snapshots", description="List snapshots of a VPS")
-@app_commands.describe(vps="VPS name")
-@gate("user")
-async def vm_snapshots(interaction: discord.Interaction, vps: str):
-    await interaction.response.defer(ephemeral=True)
-    if err := guard(interaction, vps):
-        return await send(interaction, err)
-    rc, out, e = await lxc("query", f"/1.0/instances/{vps}/snapshots?recursion=1")
-    if rc:
-        return await send(interaction, embed("Failed", e or "unknown error"))
-    names = [s["name"] for s in json.loads(out or "[]")]
-    await send(interaction, embed(f"Snapshots {vps}", "\n".join(f"`{n}`" for n in names) or "No snapshots yet."))
-
-
-@tree.command(name="vm-restore", description="Restore a VPS from a snapshot")
-@app_commands.describe(vps="VPS name", snapshot="Snapshot name")
-@gate("user")
-async def vm_restore(interaction: discord.Interaction, vps: str, snapshot: str):
-    await interaction.response.defer(ephemeral=True)
-    if err := guard(interaction, vps):
-        return await send(interaction, err)
-    if not await confirmed(interaction, "Confirm restore",
-                           f"Restore `{vps}` to `{snapshot}`? Current state will be lost."):
-        return await send(interaction, embed("Cancelled", "No changes were made."))
-    rc, _, e = await lxc("restore", vps, snapshot, timeout=600)
-    if rc:
-        return await send(interaction, embed("Failed", e or "unknown error"))
-    await send(interaction, embed("Restored", f"`{vps}` restored to `{snapshot}`."))
-
-
-@tree.command(name="vm-host", description="Show host load, memory, disk and instance count")
-@gate("user")
-async def vm_host(interaction: discord.Interaction):
-    await interaction.response.defer(ephemeral=True)
+@bot.command(name="host", help="Show host load, memory, disk and instances")
+@requires("user")
+async def cmd_host(ctx):
     du = shutil.disk_usage("/")
     mem = {}
     with open("/proc/meminfo") as f:
@@ -485,229 +619,428 @@ async def vm_host(interaction: discord.Interaction):
             key, val = line.split(":", 1)
             mem[key] = int(val.split()[0]) // 1024
     load1, load5, load15 = os.getloadavg()
-    count = len(await instances())
-    await send(interaction, embed("Host Status", "", [
+    count = len(await fetch_instances("local") or [])
+    await ctx.reply(embed=embed("Host Status", "", [
         ("Load (1/5/15)", f"{load1:.2f} / {load5:.2f} / {load15:.2f}", True),
         ("Memory", f"{(mem['MemTotal'] - mem['MemAvailable']) // 1024} / {mem['MemTotal'] // 1024} GB", True),
         ("Disk", f"{du.used // 2**30} / {du.total // 2**30} GB", True),
-        ("Instances", count, True),
-    ]))
+        ("Local instances", count, True),
+    ], icon="host"), mention_author=False)
 
 
-# ================================================================ ADMIN COMMANDS
+@bot.command(name="plans", help="Show deploy plans")
+@requires("user")
+async def cmd_plans(ctx):
+    await ctx.reply(embed=embed("Plans", "\n".join(
+        f"`{k}`: {v['cpu']} vCPU / {v['ram']} GB RAM / {v['disk']} GB disk" for k, v in PLANS.items()), icon="vps"),
+        mention_author=False)
 
-@tree.command(name="vm-deploy", description="Deploy a new LXC VPS")
-@app_commands.describe(
-    name="VPS name",
-    image="Base image",
-    cpu="vCPU count",
-    ram_gb="RAM in GB",
-    disk_gb="Disk in GB",
-    owner="User who receives the VPS (defaults to you)",
-)
-@app_commands.choices(image=[app_commands.Choice(name=i, value=i) for i in IMAGES])
-@gate("admin")
-async def vm_deploy(
-    interaction: discord.Interaction,
-    name: str,
-    cpu: app_commands.Range[int, 1, 16] = 2,
-    ram_gb: app_commands.Range[int, 1, 64] = 2,
-    disk_gb: app_commands.Range[int, 5, 500] = 20,
-    image: str = DEFAULT_IMAGE,
-    owner: discord.User | None = None,
-):
-    await interaction.response.defer(ephemeral=True)
-    name = name.lower()
-    if not NAME_RE.match(name):
-        return await send(interaction, embed("Invalid name", "Use 3-30 lowercase letters, digits or dashes, starting with a letter."))
-    if await instance(name):
-        return await send(interaction, embed("Name taken", f"`{name}` already exists on the host."))
-    target = owner.id if owner else interaction.user.id
-    rc, _, e = await lxc("launch", image, name,
-                         "-c", f"limits.cpu={cpu}",
-                         "-c", f"limits.memory={ram_gb}GiB",
-                         "-d", f"root,size={disk_gb}GiB", timeout=900)
+
+@bot.command(name="images", help="Show base images")
+@requires("user")
+async def cmd_images(ctx):
+    await ctx.reply(embed=embed("Images", "\n".join(f"`{i}`" for i in IMAGES), icon="vps"), mention_author=False)
+
+
+# ---------------------------------------------------------------- VPS (user)
+
+@bot.command(name="list", help="List VPS you can manage")
+@requires("user")
+async def cmd_list(ctx):
+    live = await live_map()
+    rows = []
+    for vid, meta in store.data["vps"].items():
+        if can_manage(ctx.author.id, vid):
+            item = live.get((meta["node"], meta["lxc"]))
+            rows.append(f"`{meta['name']}` `{vid}` - {status_of(item).lower()} - {ipv4(item)}")
+    await ctx.reply(embed=embed("Your VPS", "\n".join(rows) or "No VPS assigned to you.", icon="vps"), mention_author=False)
+
+
+@bot.command(name="info", help="Show details for a VPS")
+@requires("user")
+async def cmd_info(ctx, vps: str):
+    vid = find_vps(vps)
+    if not vid or not can_manage(ctx.author.id, vid):
+        return await reply_err(ctx, "Not found", f"No VPS you manage matches `{vps}`.")
+    await ctx.reply(embed=await manage_embed(vid), mention_author=False)
+
+
+@bot.command(name="manage", help="Open the control panel for a VPS")
+@requires("user")
+async def cmd_manage(ctx, vps: str = None):
+    if vps:
+        vid = find_vps(vps)
+        if not vid or not can_manage(ctx.author.id, vid):
+            return await reply_err(ctx, "Not found", f"No VPS you manage matches `{vps}`.")
+        return await ctx.reply(embed=await manage_embed(vid), view=ManageView(vid), mention_author=False)
+    owned = [v for v in store.data["vps"] if can_manage(ctx.author.id, v)]
+    if not owned:
+        return await reply_err(ctx, "No VPS", "Nothing is assigned to you yet.")
+    await ctx.reply(embed=embed("Pick a VPS", "Choose one to open its control panel."),
+                    view=PickView(owned), mention_author=False)
+
+
+@bot.command(name="ip", help="Show a VPS IPv4 address")
+@requires("user")
+async def cmd_ip(ctx, vps: str):
+    vid = find_vps(vps)
+    if not vid or not can_manage(ctx.author.id, vid):
+        return await reply_err(ctx, "Not found", f"No VPS you manage matches `{vps}`.")
+    await ctx.reply(embed=embed("IPv4", f"`{store.data['vps'][vid]['name']}` is at `{ipv4(await vps_item(vid))}`.", icon="vps"),
+                    mention_author=False)
+
+
+@bot.command(name="exec", help="Run a shell command inside a VPS")
+@requires("user")
+async def cmd_exec(ctx, vps: str, *, command: str):
+    vid = find_vps(vps)
+    if not vid or not can_manage(ctx.author.id, vid):
+        return await reply_err(ctx, "Not found", f"No VPS you manage matches `{vps}`.")
+    async with ctx.typing():
+        rc, out, err = await lxc("exec", lxc_ref(vid), "--", "sh", "-c", command, timeout=60)
+    output = "\n".join(p for p in (out, err) if p).strip() or "(no output)"
+    await ctx.reply(embed=embed(f"Exec: {store.data['vps'][vid]['name']}", f"```\n{output[-3000:]}\n```", [("Exit code", rc, True)], icon="vps"),
+                    mention_author=False)
+
+
+@bot.command(name="ddos", help="Check a VPS (or the host) for a DDoS signature")
+@requires("user")
+async def cmd_ddos(ctx, vps: str = None):
+    if vps:
+        vid = find_vps(vps)
+        if not vid or not can_manage(ctx.author.id, vid):
+            return await reply_err(ctx, "Not found", f"No VPS you manage matches `{vps}`.")
+        target = store.data["vps"][vid]["name"]
+        async with ctx.typing():
+            _, out, err = await lxc("exec", lxc_ref(vid), "--", "sh", "-c", DDOS_CMD, timeout=60)
+    else:
+        if not has_level(ctx.author.id, "admin"):
+            return await reply_err(ctx, "Access denied", "Only admins can check the host.")
+        target = "host"
+        async with ctx.typing():
+            _, out, err = await sh("sh", "-c", DDOS_CMD, timeout=60)
+
+    text = out or err
+    syn = int(re.search(r"SYN_RECV=(\d+)", text).group(1)) if re.search(r"SYN_RECV=(\d+)", text) else 0
+    estab = int(re.search(r"ESTAB=(\d+)", text).group(1)) if re.search(r"ESTAB=(\d+)", text) else 0
+    tops = [int(c) for c in re.findall(r"^\s*(\d+) \S+$", text, re.M)]
+    top = max(tops, default=0)
+    if syn >= 200 or top >= 300:
+        icon, verdict = "warn", "Possible flood: large SYN backlog or one source is dominating connections."
+    elif syn >= 50 or top >= 100:
+        icon, verdict = "warn", "Elevated: connection pattern is unusual. Keep watching."
+    else:
+        icon, verdict = "ok", "Clear: no flood signature detected."
+    note = " Install iproute2 for accurate results." if "not found" in text.lower() else ""
+    top_lines = "\n".join(l for l in text.splitlines() if re.match(r"^\s*\d+ \S+$", l)) or "none"
+    await ctx.reply(embed=embed("DDoS check", f"{verdict}{note}\n\nDetection only: this does not block traffic. "
+                                              "Use a firewall or upstream protection to mitigate.", [
+        ("Target", target, True),
+        ("Half-open (SYN)", syn, True),
+        ("Established", estab, True),
+        ("Top sources", f"```\n{top_lines[:900]}\n```", False),
+    ], icon=icon), mention_author=False)
+
+
+def vps_command(name, action, desc, secret=False):
+    @bot.command(name=name, help=desc)
+    @requires("user")
+    async def _cmd(ctx, vps: str):
+        vid = find_vps(vps)
+        if not vid:
+            return await reply_err(ctx, "Not found", f"No VPS matches `{vps}`.")
+        if not can_manage(ctx.author.id, vid):
+            return await reply_err(ctx, "Access denied", "You can only manage VPS assigned to you.")
+        async with ctx.typing():
+            e = await perform(vid, action)
+        if secret:
+            return await dm(ctx, e)
+        await ctx.reply(embed=e, mention_author=False)
+    return _cmd
+
+
+vps_command("start", "start", "Start a VPS")
+vps_command("stop", "stop", "Stop a VPS")
+vps_command("restart", "restart", "Restart a VPS")
+vps_command("sshx", "sshx", "Start a shared SSHX terminal (sent by DM)", secret=True)
+vps_command("sshx-stop", "sshx_stop", "Stop the SSHX terminal")
+vps_command("health", "health", "Health check for a VPS")
+vps_command("usage", "usage", "Live CPU, memory and disk usage")
+vps_command("password", "password", "Reset root password (sent by DM)", secret=True)
+vps_command("snapshot", "snapshot", "Create a timestamped snapshot")
+
+
+@bot.command(name="snapshots", help="List snapshots of a VPS")
+@requires("user")
+async def cmd_snapshots(ctx, vps: str):
+    vid = find_vps(vps)
+    if not vid or not can_manage(ctx.author.id, vid):
+        return await reply_err(ctx, "Not found", f"No VPS you manage matches `{vps}`.")
+    rc, out, e = await lxc("query", f"/1.0/instances/{lxc_ref(vid)}/snapshots?recursion=1")
     if rc:
-        return await send(interaction, embed("Deploy failed", e or "unknown error"))
-    await asyncio.sleep(5)
-    store.data["vps"][name] = {
-        "owner": str(target), "image": image, "cpu": cpu,
-        "ram_gb": ram_gb, "disk_gb": disk_gb,
-        "created": datetime.now(timezone.utc).isoformat(),
-        "deployed_by": str(interaction.user.id),
-    }
-    store.save()
-    item = await instance(name)
-    await send(interaction, embed("VPS deployed", f"`{name}` is online.", [
-        ("Owner", f"<@{target}>", True),
-        ("Image", image, True),
-        ("vCPU", cpu, True),
-        ("RAM", f"{ram_gb} GB", True),
-        ("Disk", f"{disk_gb} GB", True),
-        ("IPv4", ipv4(item), True),
-        ("Status", status_of(item), True),
-    ]))
+        return await reply_err(ctx, "Failed", e or "unknown error")
+    names = [s["name"] for s in json.loads(out or "[]")]
+    await ctx.reply(embed=embed(f"Snapshots: {store.data['vps'][vid]['name']}",
+                                "\n".join(f"`{n}`" for n in names) or "No snapshots yet.", icon="snap"),
+                    mention_author=False)
 
 
-@tree.command(name="vm-delete", description="Permanently delete a VPS")
-@app_commands.describe(vps="VPS name")
-@gate("admin")
-async def vm_delete(interaction: discord.Interaction, vps: str):
-    await interaction.response.defer(ephemeral=True)
-    if vps not in store.data["vps"] and not await instance(vps):
-        return await send(interaction, embed("Not found", f"`{vps}` does not exist."))
-    if not await confirmed(interaction, "Confirm delete", f"Permanently delete `{vps}` and all its data?"):
-        return await send(interaction, embed("Cancelled", "No changes were made."))
-    rc, _, e = await lxc("delete", vps, "--force", timeout=300)
+@bot.command(name="restore", help="Restore a VPS from a snapshot")
+@requires("user")
+async def cmd_restore(ctx, vps: str, snapshot: str):
+    vid = find_vps(vps)
+    if not vid or not can_manage(ctx.author.id, vid):
+        return await reply_err(ctx, "Not found", f"No VPS you manage matches `{vps}`.")
+    ok, msg = await ask_confirm(ctx, "Confirm restore",
+                                f"Restore `{store.data['vps'][vid]['name']}` to `{snapshot}`? Current state will be lost.")
+    if not ok:
+        return await msg.edit(embed=embed("Cancelled", "No changes were made."), view=None)
+    rc, _, e = await lxc("restore", lxc_ref(vid), snapshot, timeout=600)
+    result = embed("Restored", f"Restored to `{snapshot}`.", icon="snap") if not rc else embed("Failed", e or "unknown error", icon="err")
+    await msg.edit(embed=result, view=None)
+
+
+# ---------------------------------------------------------------- admin
+
+@bot.command(name="vps-deploy", help="Open the deploy panel (dropdowns)")
+@requires("admin")
+async def cmd_vps_deploy(ctx):
+    view = DeployView(ctx.author.id)
+    await ctx.reply(embed=view.preview(), view=view, mention_author=False)
+
+
+@bot.command(name="resize", help="Resize a VPS: resize <vps> <cpu> <ram_gb> [disk_gb]")
+@requires("admin")
+async def cmd_resize(ctx, vps: str, cpu: int, ram_gb: int, disk_gb: int = 0):
+    vid = find_vps(vps)
+    if not vid:
+        return await reply_err(ctx, "Not found", f"No VPS matches `{vps}`.")
+    if not (1 <= cpu <= 32 and 1 <= ram_gb <= 128):
+        return await reply_err(ctx, "Invalid size", "CPU must be 1-32 and RAM 1-128 GB.")
+    ref = lxc_ref(vid)
+    rc, _, e = await lxc("config", "set", ref, "limits.cpu", str(cpu))
+    if not rc:
+        rc, _, e = await lxc("config", "set", ref, "limits.memory", f"{ram_gb}GiB")
+    if not rc and disk_gb:
+        rc, _, e = await lxc("config", "device", "set", ref, "root", f"size={disk_gb}GiB")
     if rc:
-        return await send(interaction, embed("Failed", e or "unknown error"))
-    store.data["vps"].pop(vps, None)
+        return await reply_err(ctx, "Resize failed", e or "unknown error")
+    meta = store.data["vps"][vid]
+    meta.update(cpu=cpu, ram=ram_gb)
+    if disk_gb:
+        meta["disk"] = disk_gb
     store.save()
-    await send(interaction, embed("VPS deleted", f"`{vps}` was removed."))
+    await ctx.reply(embed=embed("Resized", f"`{meta['name']}` is now {cpu} vCPU / {ram_gb} GB RAM"
+                                           f"{f' / {disk_gb} GB disk' if disk_gb else ''}.", icon="ok"),
+                    mention_author=False)
 
 
-@tree.command(name="vm-limits", description="Change CPU and RAM limits of a VPS")
-@app_commands.describe(vps="VPS name", cpu="vCPU count", ram_gb="RAM in GB")
-@gate("admin")
-async def vm_limits(interaction: discord.Interaction, vps: str,
-                    cpu: app_commands.Range[int, 1, 16], ram_gb: app_commands.Range[int, 1, 64]):
-    await interaction.response.defer(ephemeral=True)
-    rc1, _, e1 = await lxc("config", "set", vps, "limits.cpu", str(cpu))
-    rc2, _, e2 = await lxc("config", "set", vps, "limits.memory", f"{ram_gb}GiB")
-    if rc1 or rc2:
-        return await send(interaction, embed("Failed", e1 or e2 or "unknown error"))
-    if vps in store.data["vps"]:
-        store.data["vps"][vps].update(cpu=cpu, ram_gb=ram_gb)
-        store.save()
-    await send(interaction, embed("Limits updated", f"`{vps}` now has {cpu} vCPU and {ram_gb} GB RAM."))
+@bot.command(name="delete", help="Permanently delete a VPS")
+@requires("admin")
+async def cmd_delete(ctx, vps: str):
+    vid = find_vps(vps)
+    if not vid:
+        return await reply_err(ctx, "Not found", f"No VPS matches `{vps}`.")
+    ok, msg = await ask_confirm(ctx, "Confirm delete",
+                                f"Permanently delete `{store.data['vps'][vid]['name']}` ({vid}) and all its data?")
+    result = await perform(vid, "delete") if ok else embed("Cancelled", "No changes were made.")
+    await msg.edit(embed=result, view=None)
 
 
-@tree.command(name="vm-transfer", description="Reassign a VPS to another user")
-@app_commands.describe(vps="VPS name", member="New owner")
-@gate("admin")
-async def vm_transfer(interaction: discord.Interaction, vps: str, member: discord.User):
-    await interaction.response.defer(ephemeral=True)
-    if vps not in store.data["vps"]:
-        return await send(interaction, embed("Not found", f"`{vps}` is not tracked by Virtual Manager."))
-    store.data["vps"][vps]["owner"] = str(member.id)
+@bot.command(name="transfer", help="Reassign a VPS: transfer <vps> <user>")
+@requires("admin")
+async def cmd_transfer(ctx, vps: str, member: discord.User):
+    vid = find_vps(vps)
+    if not vid:
+        return await reply_err(ctx, "Not found", f"No VPS matches `{vps}`.")
+    store.data["vps"][vid]["owner"] = str(member.id)
     store.save()
-    await send(interaction, embed("Transferred", f"`{vps}` now belongs to <@{member.id}>."))
+    await ctx.reply(embed=embed("Transferred", f"`{store.data['vps'][vid]['name']}` now belongs to <@{member.id}>.", icon="ok"),
+                    mention_author=False)
 
 
-@tree.command(name="vm-all", description="List every instance on the host")
-@gate("admin")
-async def vm_all(interaction: discord.Interaction):
-    await interaction.response.defer(ephemeral=True)
-    rows = [f"`{i['name']}` - {i['status'].lower()} - {ipv4(i)}" for i in await instances()]
-    await send(interaction, embed("All Instances", "\n".join(rows) or "The host has no instances."))
+@bot.command(name="all", help="List every VPS on every node")
+@requires("admin")
+async def cmd_all(ctx):
+    live = await live_map()
+    rows = [f"`{n}` - {status_of(i).lower()} - {ipv4(i)} - node {node}" for (node, n), i in live.items()]
+    await ctx.reply(embed=embed("All instances", "\n".join(rows) or "No instances found.", icon="vps"), mention_author=False)
 
 
-@tree.command(name="vm-images", description="Show the base images you can deploy")
-@gate("admin")
-async def vm_images(interaction: discord.Interaction):
-    await interaction.response.defer(ephemeral=True)
-    await send(interaction, embed("Images", "\n".join(f"`{i}`" for i in IMAGES)))
-
-
-@tree.command(name="vm-users", description="List users, roles and VPS counts")
-@gate("admin")
-async def vm_users(interaction: discord.Interaction):
-    await interaction.response.defer(ephemeral=True)
+@bot.command(name="users", help="List users and roles")
+@requires("admin")
+async def cmd_users(ctx):
     lines = [f"<@{OWNER_ID}> - owner"]
     for uid, role in store.data["roles"].items():
         count = sum(1 for v in store.data["vps"].values() if v["owner"] == uid)
         lines.append(f"<@{uid}> - {role} - {count} VPS")
-    await send(interaction, embed("Users", "\n".join(lines)))
+    await ctx.reply(embed=embed("Users", "\n".join(lines), icon="lock"), mention_author=False)
 
 
-@tree.command(name="vm-user-add", description="Grant a user access to Virtual Manager")
-@app_commands.describe(member="User to grant access")
-@gate("admin")
-async def vm_user_add(interaction: discord.Interaction, member: discord.User):
-    await interaction.response.defer(ephemeral=True)
-    current = role_of(member.id)
-    if current:
-        return await send(interaction, embed("Already has a role", f"<@{member.id}> is {current}."))
+@bot.command(name="user-add", help="Grant a user access")
+@requires("admin")
+async def cmd_user_add(ctx, member: discord.User):
+    if role_of(member.id):
+        return await reply_err(ctx, "Already has a role", f"<@{member.id}> is {role_of(member.id)}.")
     store.data["roles"][str(member.id)] = "user"
     store.save()
-    await send(interaction, embed("User added", f"<@{member.id}> can now use Virtual Manager."))
+    await ctx.reply(embed=embed("User added", f"<@{member.id}> can now use Virtual Manager.", icon="ok"), mention_author=False)
 
 
-@tree.command(name="vm-user-remove", description="Revoke a user's access")
-@app_commands.describe(member="User to remove")
-@gate("admin")
-async def vm_user_remove(interaction: discord.Interaction, member: discord.User):
-    await interaction.response.defer(ephemeral=True)
+@bot.command(name="user-remove", help="Revoke a user's access")
+@requires("admin")
+async def cmd_user_remove(ctx, member: discord.User):
     role = store.data["roles"].get(str(member.id))
     if role is None:
-        return await send(interaction, embed("Not registered", f"<@{member.id}> has no Virtual Manager role."))
-    if role == "admin" and not has_level(interaction.user.id, "owner"):
-        return await send(interaction, embed("Access denied", "Only the owner can remove an admin."))
+        return await reply_err(ctx, "Not registered", f"<@{member.id}> has no role.")
+    if role == "admin" and not has_level(ctx.author.id, "owner"):
+        return await reply_err(ctx, "Access denied", "Only the owner can remove an admin.")
     store.data["roles"].pop(str(member.id))
     store.save()
-    await send(interaction, embed("User removed", f"<@{member.id}> lost access."))
+    await ctx.reply(embed=embed("User removed", f"<@{member.id}> lost access.", icon="ok"), mention_author=False)
 
 
-# ================================================================ OWNER COMMANDS
+@bot.group(name="node", help="Manage nodes", invoke_without_command=True)
+@requires("admin")
+async def cmd_node(ctx):
+    await ctx.reply(embed=embed("Nodes", f"`{PREFIX}node list`\n`{PREFIX}node add <name> <address> <token>`\n"
+                                         f"`{PREFIX}node remove <name>`", icon="host"), mention_author=False)
 
-@tree.command(name="vm-admin-add", description="Promote a user to admin")
-@app_commands.describe(member="User to promote")
-@gate("owner")
-async def vm_admin_add(interaction: discord.Interaction, member: discord.User):
-    await interaction.response.defer(ephemeral=True)
+
+@cmd_node.command(name="list")
+@requires("admin")
+async def cmd_node_list(ctx):
+    rows = []
+    for name, meta in store.data["nodes"].items():
+        count = sum(1 for v in store.data["vps"].values() if v["node"] == name)
+        rows.append(f"`{name}` - {meta.get('address') or 'this host'} - {count} VPS")
+    await ctx.reply(embed=embed("Nodes", "\n".join(rows), icon="host"), mention_author=False)
+
+
+@cmd_node.command(name="add")
+@requires("admin")
+async def cmd_node_add(ctx, name: str, address: str, token: str):
+    name = name.lower()
+    if not NAME_RE.match(name) or name == "local":
+        return await reply_err(ctx, "Invalid name", "Pick a different node name.")
+    url = remote_url(address)
+    rc, _, e = await lxc("remote", "add", name, url, "--token", token, "--accept-certificate", timeout=60)
+    if rc:
+        return await reply_err(ctx, "Could not add node", e or "unknown error")
+    store.data["nodes"][name] = {"address": url}
+    store.save()
+    await ctx.reply(embed=embed("Node added", f"`{name}` registered at {url}. Delete your token message now.", icon="ok"),
+                    mention_author=False)
+
+
+@cmd_node.command(name="remove")
+@requires("admin")
+async def cmd_node_remove(ctx, name: str):
+    name = name.lower()
+    if name == "local" or name not in store.data["nodes"]:
+        return await reply_err(ctx, "Not found", "That node cannot be removed.")
+    if any(v["node"] == name for v in store.data["vps"].values()):
+        return await reply_err(ctx, "Node in use", "Move or delete its VPS first.")
+    await lxc("remote", "remove", name)
+    store.data["nodes"].pop(name)
+    store.save()
+    await ctx.reply(embed=embed("Node removed", f"`{name}` was removed.", icon="ok"), mention_author=False)
+
+
+@bot.command(name="nodecheck", help="Check whether every node is reachable")
+@requires("admin")
+async def cmd_nodecheck(ctx):
+    async with ctx.typing():
+        fields = []
+        for name, meta in store.data["nodes"].items():
+            items = await fetch_instances(name)
+            if items is None:
+                fields.append((name, "UNREACHABLE", True))
+            else:
+                running = sum(1 for i in items if i["status"] == "Running")
+                fields.append((name, f"Online: {running}/{len(items)} running", True))
+    await ctx.reply(embed=embed("Node check", "", fields, icon="host"), mention_author=False)
+
+
+# ---------------------------------------------------------------- owner
+
+@bot.command(name="admin-add", help="Promote a user to admin")
+@requires("owner")
+async def cmd_admin_add(ctx, member: discord.User):
     if member.id == OWNER_ID:
-        return await send(interaction, embed("No change", "The owner already has full access."))
+        return await reply_err(ctx, "No change", "The owner already has full access.")
     store.data["roles"][str(member.id)] = "admin"
     store.save()
-    await send(interaction, embed("Admin added", f"<@{member.id}> is now an admin."))
+    await ctx.reply(embed=embed("Admin added", f"<@{member.id}> is now an admin.", icon="lock"), mention_author=False)
 
 
-@tree.command(name="vm-admin-remove", description="Demote an admin to user")
-@app_commands.describe(member="Admin to demote")
-@gate("owner")
-async def vm_admin_remove(interaction: discord.Interaction, member: discord.User):
-    await interaction.response.defer(ephemeral=True)
+@bot.command(name="admin-remove", help="Demote an admin to user")
+@requires("owner")
+async def cmd_admin_remove(ctx, member: discord.User):
     if store.data["roles"].get(str(member.id)) != "admin":
-        return await send(interaction, embed("Not an admin", f"<@{member.id}> is not an admin."))
+        return await reply_err(ctx, "Not an admin", f"<@{member.id}> is not an admin.")
     store.data["roles"][str(member.id)] = "user"
     store.save()
-    await send(interaction, embed("Admin removed", f"<@{member.id}> is now a user."))
+    await ctx.reply(embed=embed("Admin removed", f"<@{member.id}> is now a user.", icon="lock"), mention_author=False)
 
 
-@tree.command(name="vm-brand", description="Create the Virtual Manager custom emoji from an image")
-@app_commands.describe(image="PNG or GIF, under 256 KB")
-@gate("owner")
-async def vm_brand(interaction: discord.Interaction, image: discord.Attachment):
-    await interaction.response.defer(ephemeral=True)
-    guild = interaction.guild
+@bot.command(name="emoji-sync", help="Upload every image in the emojis folder as a custom emoji")
+@requires("owner")
+async def cmd_emoji_sync(ctx):
+    guild = ctx.guild
     if guild is None:
-        return await send(interaction, embed("Server only", "Run this inside a server."))
-    if image.size > 256 * 1024:
-        return await send(interaction, embed("Too large", "The emoji image must be under 256 KB."))
-    old = store.data.get("brand_emoji")
-    if old:
-        try:
-            await guild.delete_emoji(discord.Object(id=old))
-        except discord.HTTPException:
-            pass
-    try:
-        emoji = await guild.create_custom_emoji(
-            name=BRAND_NAME, image=await image.read(), reason="Virtual Manager brand")
-    except discord.HTTPException as exc:
-        return await send(interaction, embed("Failed", str(exc)[:500]))
-    store.data["brand_emoji"] = emoji.id
+        return await reply_err(ctx, "Server only", "Run this inside a server.")
+    if not os.path.isdir(EMOJI_DIR):
+        return await reply_err(ctx, "Missing folder", f"Create `{EMOJI_DIR}/` and add PNG or GIF files.")
+    existing = {e.name: e for e in guild.emojis}
+    created, linked, failed = [], [], []
+    async with ctx.typing():
+        for fn in sorted(os.listdir(EMOJI_DIR)):
+            stem, ext = os.path.splitext(fn)
+            if ext.lower() not in (".png", ".gif", ".jpg", ".jpeg"):
+                continue
+            name = re.sub(r"[^A-Za-z0-9_]", "_", stem)[:32]
+            if len(name) < 2:
+                continue
+            if name in existing:
+                store.data["emojis"][name] = existing[name].id
+                linked.append(name)
+                continue
+            path = os.path.join(EMOJI_DIR, fn)
+            if os.path.getsize(path) > 256 * 1024:
+                failed.append(f"{name} (over 256 KB)")
+                continue
+            try:
+                with open(path, "rb") as f:
+                    em = await guild.create_custom_emoji(name=name, image=f.read(), reason="Virtual Manager emoji sync")
+                store.data["emojis"][name] = em.id
+                created.append(name)
+            except discord.HTTPException as exc:
+                failed.append(f"{name}: {str(exc)[:80]}")
     store.save()
-    await send(interaction, embed("Brand set", f"Custom emoji created: {emoji}"))
+    await ctx.reply(embed=embed("Emoji sync", "", [
+        ("Created", ", ".join(created) or "none", False),
+        ("Already existed", ", ".join(linked) or "none", False),
+        ("Failed", "\n".join(failed) or "none", False),
+    ], icon="ok"), mention_author=False)
 
 
-@tree.command(name="vm-export", description="Download the Virtual Manager database file")
-@gate("owner")
-async def vm_export(interaction: discord.Interaction):
-    await interaction.response.defer(ephemeral=True)
+@bot.command(name="emoji-list", help="Show linked custom emoji")
+@requires("owner")
+async def cmd_emoji_list(ctx):
+    names = sorted(store.data["emojis"])
+    await ctx.reply(embed=embed("Custom emoji", "\n".join(f"`{n}` {E(n)}" for n in names) or "None linked yet. Run emoji-sync.", icon="ok"),
+                    mention_author=False)
+
+
+@bot.command(name="export", help="Download the database file")
+@requires("owner")
+async def cmd_export(ctx):
     store.save()
-    await send(interaction, embed("Database export", "Keep this file private. It contains roles and VPS records."),
-               file=discord.File(DB_PATH))
+    await ctx.author.send(embed=embed("Database export", "Keep this private. It contains roles and VPS records."),
+                          file=discord.File(DB_PATH))
+    await ctx.reply(embed=embed("Sent", "Check your DMs."), mention_author=False)
 
 
 if __name__ == "__main__":
-    client.run(TOKEN)
+    bot.run(TOKEN)

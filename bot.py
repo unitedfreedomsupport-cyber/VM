@@ -67,6 +67,16 @@ class Store:
 
 store = Store(DB_PATH)
 
+# Plans are editable with .planedit. The live PLANS dict is loaded from the database.
+store.data.setdefault("plans", {k: dict(v) for k, v in PLANS.items()})
+PLANS.clear()
+PLANS.update({k: dict(v) for k, v in store.data["plans"].items()})
+
+
+def save_plans():
+    store.data["plans"] = {k: dict(v) for k, v in PLANS.items()}
+    store.save()
+
 
 # ================================================================ shell / lxc
 
@@ -147,23 +157,57 @@ def usage_text(item):
     return cpu_s, mem, disk
 
 
+TRY_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
+
+
 async def start_sshx(ref):
     script = (
-        "command -v curl >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq curl) "
-        "|| apk add -q curl || true; "
-        "command -v sshx >/dev/null 2>&1 || curl -sSf https://sshx.io/get | sh; "
+        "export PATH=/usr/local/bin:/usr/bin:/bin:$PATH; "
+        "command -v curl >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq curl) || apk add -q curl || true; "
+        "command -v sshx >/dev/null 2>&1 || curl -sSf https://sshx.io/get | sh >/tmp/sshx-install.log 2>&1 || true; "
+        "SSHX_BIN=$(command -v sshx || echo /usr/local/bin/sshx); "
         "pkill -x sshx 2>/dev/null || true; rm -f /tmp/sshx.log; "
-        "setsid sh -c 'exec sshx' </dev/null >/tmp/sshx.log 2>&1 &"
+        "setsid $SSHX_BIN </dev/null >/tmp/sshx.log 2>&1 & "
     )
     await lxc("exec", ref, "--", "sh", "-c", script, timeout=600)
     log = ""
-    for _ in range(40):
+    for _ in range(30):
         _, log, _ = await lxc("exec", ref, "--", "sh", "-c", "cat /tmp/sshx.log 2>/dev/null", timeout=20)
         match = SSHX_RE.search(log)
         if match:
-            return match.group(0), ""
+            return match.group(0), log
         await asyncio.sleep(1.5)
     return None, log
+
+
+async def start_web_terminal(ref):
+    """Fallback: browser terminal (ttyd) exposed through a Cloudflare quick tunnel. No account needed."""
+    pw = secrets.token_urlsafe(12)
+    script = (
+        "export PATH=/usr/local/bin:/usr/bin:/bin:$PATH; "
+        "command -v curl >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq curl) || apk add -q curl || true; "
+        "command -v ttyd >/dev/null 2>&1 || (apt-get install -y -qq ttyd >/dev/null 2>&1) || apk add -q ttyd >/dev/null 2>&1 || true; "
+        "if ! command -v cloudflared >/dev/null 2>&1; then "
+        "A=amd64; case $(uname -m) in aarch64|arm64) A=arm64;; esac; "
+        "curl -fsSL -o /usr/local/bin/cloudflared "
+        "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-$A "
+        "&& chmod +x /usr/local/bin/cloudflared; "
+        "fi; "
+        "pkill -x ttyd 2>/dev/null || true; pkill -x cloudflared 2>/dev/null || true; "
+        "rm -f /tmp/ttyd.log /tmp/tunnel.log; "
+        "setsid ttyd -p 7681 -c vm:" + pw + " -W sh </dev/null >/tmp/ttyd.log 2>&1 & "
+        "setsid cloudflared tunnel --no-autoupdate --url http://localhost:7681 </dev/null >/tmp/tunnel.log 2>&1 & "
+    )
+    await lxc("exec", ref, "--", "sh", "-c", script, timeout=900)
+    log = ""
+    for _ in range(40):
+        _, log, _ = await lxc("exec", ref, "--", "sh", "-c",
+                              "cat /tmp/tunnel.log 2>/dev/null; echo ---; cat /tmp/ttyd.log 2>/dev/null", timeout=20)
+        match = TRY_RE.search(log)
+        if match:
+            return match.group(0), "vm", pw, log
+        await asyncio.sleep(2)
+    return None, "", "", log
 
 
 def remote_url(addr):
@@ -271,12 +315,19 @@ async def perform(vid, action):
 
     if action == "sshx":
         link, log = await start_sshx(ref)
-        if not link:
-            return embed("SSHX failed", f"No link was produced. Last log lines:\n```\n{log[-1200:] or 'no output'}\n```", icon="err")
-        return embed("SSHX live", f"{link}\n\nAnyone with this link has root access. Stop it when finished.", icon="sshx")
+        if link:
+            return embed("SSHX live", f"{link}\n\nAnyone with this link has root access. Stop it when finished.", icon="sshx")
+        url, user, pw, tlog = await start_web_terminal(ref)
+        if url:
+            return embed("Web terminal live (fallback)",
+                         f"{url}\n\nUsername: `{user}`\nPassword: ||{pw}||\n\n"
+                         "Open the link in any browser on PC or phone. Stop it with Stop SSHX.", icon="sshx")
+        return embed("Terminal failed",
+                     f"SSHX log:\n```\n{log[-600:] or 'no output'}\n```\nWeb terminal log:\n```\n{tlog[-600:] or 'no output'}\n```",
+                     icon="err")
 
     if action == "sshx_stop":
-        await lxc("exec", ref, "--", "sh", "-c", "pkill -x sshx || true")
+        await lxc("exec", ref, "--", "sh", "-c", "pkill -x sshx; pkill -x ttyd; pkill -x cloudflared; true")
         return embed("SSHX stopped", f"The shared terminal on `{meta['name']}` was closed.", icon="sshx_stop")
 
     if action == "health":
@@ -495,7 +546,7 @@ class DeployView(discord.ui.View):
     def __init__(self, author_id):
         super().__init__(timeout=300)
         self.author_id = author_id
-        self.plan = "pro"
+        self.plan = "pro" if "pro" in PLANS else next(iter(PLANS))
         self.image = DEFAULT_IMAGE
         self.node = "local"
 
@@ -589,7 +640,7 @@ async def cmd_help(ctx):
     await ctx.reply(embed=embed("Command Index", f"Prefix: `{PREFIX}`", [
         ("General", "`help` `ping` `whoami` `host` `plans` `images`", False),
         ("VPS (user)", "`list` `info` `manage` `start` `stop` `restart` `health` `usage` `ip` `exec` `sshx` `sshx-stop` `password` `snapshot` `snapshots` `restore` `ddos`", False),
-        ("Admin", "`vps-deploy` `resize` `delete` `transfer` `all` `users` `user-add` `user-remove` `node` `nodecheck`", False),
+        ("Admin", "`vps-deploy` `planedit` `resize` `delete` `transfer` `all` `users` `user-add` `user-remove` `node` `nodecheck`", False),
         ("Owner", "`admin-add` `admin-remove` `emoji-sync` `emoji-list` `export`", False),
     ], icon="vps"), mention_author=False)
 
@@ -809,6 +860,82 @@ async def cmd_vps_deploy(ctx):
     await ctx.reply(embed=view.preview(), view=view, mention_author=False)
 
 
+class PlanModal(discord.ui.Modal, title="Edit plan"):
+    def __init__(self, existing=None):
+        super().__init__()
+        self.original = existing
+        base = PLANS.get(existing, {"cpu": 2, "ram": 4, "disk": 40}) if existing else {"cpu": 2, "ram": 4, "disk": 40}
+        self.plan_name = discord.ui.TextInput(label="Plan name", max_length=20, default=existing or "")
+        self.cpu = discord.ui.TextInput(label="vCPU (1-32)", max_length=2, default=str(base["cpu"]))
+        self.ram = discord.ui.TextInput(label="RAM in GB (1-128)", max_length=3, default=str(base["ram"]))
+        self.disk = discord.ui.TextInput(label="Disk in GB (5-1000)", max_length=4, default=str(base["disk"]))
+        for item in (self.plan_name, self.cpu, self.ram, self.disk):
+            self.add_item(item)
+
+    async def on_submit(self, interaction):
+        if not has_level(interaction.user.id, "admin"):
+            return await interaction.response.send_message(embed=embed("Access denied", "Admins only.", icon="lock"), ephemeral=True)
+        name = self.plan_name.value.strip().lower()
+        try:
+            cpu, ram, disk = int(self.cpu.value), int(self.ram.value), int(self.disk.value)
+        except ValueError:
+            return await interaction.response.send_message(embed=embed("Invalid numbers", "CPU, RAM and disk must be whole numbers.", icon="err"), ephemeral=True)
+        if not (re.match(r"^[a-z][a-z0-9-]{1,19}$", name) and 1 <= cpu <= 32 and 1 <= ram <= 128 and 5 <= disk <= 1000):
+            return await interaction.response.send_message(embed=embed("Invalid plan", "Name: 2-20 chars, letters/digits/dashes. CPU 1-32, RAM 1-128 GB, disk 5-1000 GB.", icon="err"), ephemeral=True)
+        if self.original and self.original != name:
+            PLANS.pop(self.original, None)
+        PLANS[name] = {"cpu": cpu, "ram": ram, "disk": disk}
+        save_plans()
+        await interaction.response.send_message(embed=embed("Plan saved", f"`{name}`: {cpu} vCPU / {ram} GB RAM / {disk} GB disk", icon="ok"), ephemeral=True)
+
+
+class PlanEditView(discord.ui.View):
+    def __init__(self, author_id):
+        super().__init__(timeout=300)
+        self.author_id = author_id
+        self.selected = None
+        select = discord.ui.Select(placeholder="Pick a plan to edit", row=0, options=[
+            discord.SelectOption(label=k, value=k, description=f"{v['cpu']} vCPU / {v['ram']} GB / {v['disk']} GB")
+            for k, v in list(PLANS.items())[:25]])
+        select.callback = self.on_pick
+        self.add_item(select)
+
+    async def interaction_check(self, interaction):
+        if interaction.user.id != self.author_id or not has_level(interaction.user.id, "admin"):
+            await interaction.response.send_message(embed=embed("Access denied", "Admins only, and only for the person who opened this.", icon="lock"), ephemeral=True)
+            return False
+        return True
+
+    async def on_pick(self, interaction):
+        self.selected = interaction.data["values"][0]
+        await interaction.response.send_modal(PlanModal(self.selected))
+
+    @discord.ui.button(label="New plan", style=discord.ButtonStyle.success, row=1)
+    async def new_plan(self, interaction, _):
+        await interaction.response.send_modal(PlanModal(None))
+
+    @discord.ui.button(label="Delete selected", style=discord.ButtonStyle.danger, row=1)
+    async def delete_plan(self, interaction, _):
+        if not self.selected or self.selected not in PLANS:
+            return await interaction.response.send_message(embed=embed("Pick a plan first", "Select a plan in the dropdown.", icon="err"), ephemeral=True)
+        if len(PLANS) <= 1:
+            return await interaction.response.send_message(embed=embed("Keep one plan", "At least one plan must exist.", icon="err"), ephemeral=True)
+        name = self.selected
+        PLANS.pop(name, None)
+        save_plans()
+        self.selected = None
+        await interaction.response.send_message(embed=embed("Plan deleted", f"`{name}` was removed.", icon="delete"), ephemeral=True)
+
+
+@bot.command(name="planedit", help="Edit deploy plans with a dropdown, modal, and buttons")
+@requires("admin")
+async def cmd_planedit(ctx):
+    current = "\n".join(f"`{k}`: {v['cpu']} vCPU / {v['ram']} GB / {v['disk']} GB disk" for k, v in PLANS.items())
+    await ctx.reply(embed=embed("Plan editor", "Pick a plan to edit it, or create or delete plans with the buttons.",
+                                [("Current plans", current or "none", False)], icon="vps"),
+                    view=PlanEditView(ctx.author.id), mention_author=False)
+
+
 @bot.command(name="resize", help="Resize a VPS: resize <vps> <cpu> <ram_gb> [disk_gb]")
 @requires("admin")
 async def cmd_resize(ctx, vps: str, cpu: int, ram_gb: int, disk_gb: int = 0):
@@ -910,11 +1037,26 @@ async def cmd_node(ctx):
 @cmd_node.command(name="list")
 @requires("admin")
 async def cmd_node_list(ctx):
-    rows = []
-    for name, meta in store.data["nodes"].items():
-        count = sum(1 for v in store.data["vps"].values() if v["node"] == name)
-        rows.append(f"`{name}` - {meta.get('address') or 'this host'} - {count} VPS")
-    await ctx.reply(embed=embed("Nodes", "\n".join(rows), icon="host"), mention_author=False)
+    async with ctx.typing():
+        fields = []
+        for name, meta in store.data["nodes"].items():
+            items = await fetch_instances(name)
+            tracked = sum(1 for v in store.data["vps"].values() if v["node"] == name)
+            if items is None:
+                status, running, total = "OFFLINE", 0, 0
+            else:
+                status = "ONLINE"
+                running = sum(1 for i in items if i["status"] == "Running")
+                total = len(items)
+            lines = [
+                f"Address: {meta.get('address') or 'this host'}",
+                f"Running: {running}/{total}",
+                f"Tracked VPS: {tracked}",
+            ]
+            if name == "local" and status == "ONLINE":
+                lines.append(f"Load: {os.getloadavg()[0]:.2f}")
+            fields.append((f"{name} - {status}", "\n".join(lines), True))
+    await ctx.reply(embed=embed("Nodes", "", fields, icon="host"), mention_author=False)
 
 
 @cmd_node.command(name="add")
